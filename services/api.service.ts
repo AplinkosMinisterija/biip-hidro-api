@@ -145,6 +145,7 @@ function sendReadError(
 })
 export default class ApiService extends moleculer.Service {
   private activeReads = 0;
+  private activeHeavyReads = 0;
 
   @Method
   parseQueryString(req: IncomingMessage) {
@@ -169,16 +170,27 @@ export default class ApiService extends moleculer.Service {
     const call = () =>
       ApiGateway.methods.callAction.call(this, route, action, req, res, params);
     if (action === 'api.ping') return call();
-    if (this.activeReads >= MAX_IN_FLIGHT) {
+    const heavy =
+      action === aliases['GET /hydroPowerPlants/map'] ||
+      action === aliases['GET /events/all'];
+    if (
+      this.activeReads >= MAX_IN_FLIGHT ||
+      (heavy && this.activeHeavyReads >= 1)
+    ) {
       throw new ReadError('Too many concurrent reads', 503);
     }
     this.activeReads++;
+    if (heavy) this.activeHeavyReads++;
     const timer = setTimeout(() => res.destroy(), RESPONSE_DEADLINE_MS);
+    let released = false;
     const release = () => {
+      if (released) return;
+      released = true;
       clearTimeout(timer);
       res.removeListener('finish', release);
       res.removeListener('close', release);
       this.activeReads--;
+      if (heavy) this.activeHeavyReads--;
     };
     try {
       // Hold the slot while the action runs, including after client disconnect.

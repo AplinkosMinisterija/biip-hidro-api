@@ -297,11 +297,11 @@ test('keeps inherited database and scheduler actions protected and callable insi
 });
 
 test('streams the map and events as JSON arrays after their queries complete', async () => {
-  const responses = await Promise.all([
-    request('hydroPowerPlants/map', mapQuery),
-    request('events/all', plantQuery),
-  ]);
-  for (const response of responses) {
+  for (const [path, query] of [
+    ['hydroPowerPlants/map', mapQuery],
+    ['events/all', plantQuery],
+  ] as const) {
+    const response = await request(path, query);
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toBe(
       'application/json; charset=utf-8'
@@ -309,6 +309,35 @@ test('streams the map and events as JSON arrays after their queries complete', a
     expect(response.headers.get('transfer-encoding')).toBe('chunked');
     expect(await response.text()).toMatch(/^\[\{.+\}\]$/);
   }
+});
+
+test('allows plant details alongside one heavy read and rejects another heavy read', async () => {
+  let entered: () => void;
+  let complete: (rows: (typeof event)[]) => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  eventRows = () => {
+    entered();
+    return new Promise((resolve) => {
+      complete = resolve;
+    });
+  };
+  const first = request('events/all', plantQuery);
+  await started;
+  try {
+    await expectSafeError(await request('hydroPowerPlants/map', mapQuery), 503);
+    const detail = await request('hydroPowerPlants/1');
+    expect(detail.status).toBe(200);
+    await detail.json();
+  } finally {
+    complete([event]);
+    const response = await first;
+    expect(response.status).toBe(200);
+    await response.json();
+    eventRows = async () => [event];
+  }
+  expect((await request('hydroPowerPlants/map', mapQuery)).status).toBe(200);
 });
 
 test('keeps map pagination hints and groups complete, ordered series by plant', async () => {
