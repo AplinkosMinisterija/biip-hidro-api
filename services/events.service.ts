@@ -3,6 +3,12 @@
 import moleculer, { Context } from 'moleculer';
 import { Action, Service } from 'moleculer-decorators';
 import moment from 'moment';
+import {
+  boundedRows,
+  eventsQuery,
+  readTransaction,
+} from '../api/read-database';
+import { eventParams } from '../api/read-params';
 import DbConnection from '../mixins/database.mixin';
 import { COMMON_DEFAULT_SCOPES, COMMON_FIELDS, COMMON_SCOPES } from '../types';
 import { Hydro } from './hydroPowerPlants.service';
@@ -30,20 +36,6 @@ export interface Event {
     }),
     Cron,
   ],
-  actions: {
-    remove: {
-      rest: null,
-    },
-    update: {
-      rest: null,
-    },
-    create: {
-      rest: null,
-    },
-    replace: {
-      rest: null,
-    },
-  },
   crons: [
     {
       name: 'setEvents',
@@ -87,9 +79,19 @@ export interface Event {
   },
 })
 export default class eventsService extends moleculer.Service {
-  @Action({
-    timeout: 0,
-  })
+  @Action({ visibility: 'published' })
+  async all(ctx: Context) {
+    const { time, id, cap, descending, page } = eventParams(ctx.params);
+    const adapter = await this.getAdapter(ctx);
+    return readTransaction(adapter.client, async (trx) => {
+      const query = eventsQuery(trx, time, descending);
+      if (id !== undefined) query.where('hydroPowerPlantId', id);
+      if (page) return query.offset(page.offset).limit(page.size);
+      return boundedRows(await query.limit(cap + 1), cap);
+    });
+  }
+
+  @Action({ rest: null, visibility: 'protected', timeout: 0 })
   async setEvents(ctx: Context) {
     const getUrl = (hydroId: string) => {
       const queryString = `?`;

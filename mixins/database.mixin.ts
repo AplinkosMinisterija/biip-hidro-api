@@ -1,32 +1,44 @@
 'use strict';
 
 import _ from 'lodash';
+import type { ServiceSchema } from 'moleculer';
 const DbService = require('@moleculer/database').Service;
 const knex = require('../knexfile');
+const internal = { rest: null as null, visibility: 'protected' as const };
 
 export default function (opts: any = {}) {
   const adapter: any = {
     type: 'Knex',
     options: {
-      knex,
+      knex: { ...knex, acquireConnectionTimeout: 3_000 },
       collection: opts.collection,
     },
   };
 
-  opts = _.defaultsDeep(opts, { adapter }, { cache: false });
+  opts = _.defaultsDeep(opts, {
+    adapter,
+    cache: false,
+    rest: false,
+    actionVisibility: 'protected',
+  });
 
-  const schema = {
+  const schema: Partial<ServiceSchema> = {
     mixins: [DbService(opts)],
 
     actions: {
-      async findOne(ctx: any) {
-        const result: Array<any> = await this.actions.find(ctx.params);
-        if (result.length) return result[0];
-        return;
+      resolve: { rest: null },
+      findOne: {
+        ...internal,
+        async handler(ctx: any) {
+          const result = await this.actions.find({ ...ctx.params, limit: 1 });
+          return result[0];
+        },
       },
-
-      async removeAllEntities(ctx: any) {
-        return await this.clearEntities(ctx);
+      removeAllEntities: {
+        ...internal,
+        async handler(ctx: any) {
+          return this.clearEntities(ctx);
+        },
       },
     },
 

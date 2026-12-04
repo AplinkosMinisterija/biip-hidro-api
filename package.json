@@ -5,6 +5,7 @@
   "license": "MIT",
   "scripts": {
     "build": "tsc --build tsconfig.json",
+    "test": "jest --runInBand",
     "dev": "ts-node ./node_modules/moleculer/bin/moleculer-runner.js --env --hot --repl --config moleculer.config.ts services/**/*.service.ts",
     "start": "moleculer-runner --config dist/moleculer.config.js",
     "cli": "moleculer connect NATS",

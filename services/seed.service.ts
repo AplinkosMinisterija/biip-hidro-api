@@ -18,7 +18,7 @@ interface Hydro {
   name: 'seed',
 })
 export default class SeedService extends moleculer.Service {
-  @Action()
+  @Action({ rest: null, visibility: 'protected' })
   async real(ctx: Context<Record<string, unknown>>) {
     const slotsCount: number = await ctx.call('hydroPowerPlants.count');
     if (!slotsCount) {
@@ -917,7 +917,7 @@ export default class SeedService extends moleculer.Service {
 
     return Promise.all(
       data.map((data) => {
-        this.broker.call('hydroPowerPlants.create', {
+        return this.broker.call('hydroPowerPlants.create', {
           ...data,
           id: data.id,
         });
@@ -925,7 +925,7 @@ export default class SeedService extends moleculer.Service {
     );
   }
 
-  @Action()
+  @Action({ rest: null, visibility: 'protected' })
   run() {
     return this.broker
       .waitForServices(['hydroPowerPlants', 'events'])

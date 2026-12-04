@@ -13,6 +13,8 @@ Ministerija.
 - [Getting Started](#getting-started)
   - [Installation](#installation)
   - [Usage](#usage)
+- [Public reads](#public-reads)
+- [Tests](#tests)
 - [Deployment](#deployment)
 - [Contributing](#contributing)
 - [License](#license)
@@ -52,6 +54,32 @@ To get started with the BĮIP Hidro API, follow the instructions below.
    ```
 
 The API will be available at `http://localhost:3000/hidro`.
+
+## Public reads
+
+The API serves these GET routes under `/hidro/api`.
+
+| Route | Response |
+| --- | --- |
+| `/ping` | Health check timestamp |
+| `/hydroPowerPlants/map` | Plant array with observation arrays |
+| `/hydroPowerPlants/table` | Plant array with violation counts and latest basin readings |
+| `/hydroPowerPlants/:id` | Stored plant details |
+| `/hydroPowerPlants/uetk/:id` | Plant details enriched with GIS fields where available |
+| `/events/all` | Observation array |
+
+- Both detail paths take a decimal plant ID from `1` to `2147483647`. A missing active plant returns `404`.
+- Map and observation queries require `time.$gte` and `time.$lt` as ISO timestamps with a time zone. The range includes the start, excludes the end and can span up to 31 elapsed days. Query parameters accept a JSON object or its bracket-encoded equivalent.
+- `/events/all` accepts a plant ID as `query.hydroPowerPlant` or `filter.hydroPowerPlant`, either directly or with `$eq`. Sorting accepts `time` and `-time`, including a one-element array. Explicit `page` or `pageSize` requests use an array response with pagination. They default to page 1 and 10 rows and accept up to 1,000 rows per page within the applicable row limit.
+- Map and table accept `page` and `pageSize` from clients that paginate locally. Their responses include the complete bounded plant list. The table also accepts a validated `query.dateFrom` and `query.dateTo` pair as compatibility inputs. It computes the fixed today, week and month windows at Vilnius local midnight. Latest readings come from the highest observation ID.
+- Map and table accept up to 1,000 plants. Map and unfiltered observation reads allow up to 300,000 observations. Unpaged reads for one plant allow up to 10,000 observations. A result above its limit returns `422`.
+- The gateway accepts two concurrent data reads and returns `503` immediately when both slots are occupied. PostgreSQL uses a 4-second per-statement limit for public reads and the adapter allows 3 seconds to acquire a connection. GIS requests have a 3-second deadline, a 2 MiB decoded body limit and a 1,000-feature limit. Missing GIS features leave the stored plant name available.
+
+At 96 observations per plant per day, 100 plants produce 288,000 observations over 30 days and 297,600 over 31 days. One plant produces 2,976 over 31 days. All of these fit within the corresponding limits. The largest query reads at most 300,001 observation rows to detect overflow. A serialized observation has a fixed set of numeric and timestamp fields. Budgeting 256 bytes plus a separator per observation puts 300,000 observations at about 77 MB on the wire, plus up to 1,000 plants and 2 MiB of GIS fields. The gateway streams the completed map and observation arrays in chunks targeting 16 KiB, so it avoids allocating a second response-sized JSON string. With two request slots, the retained row count remains bounded at two results plus temporary driver and serializer buffers.
+
+## Tests
+
+Run `yarn test` for synthetic HTTP and adapter tests. Tests stub GIS and ingestion fetches. The PostgreSQL suite runs when `HYDRO_TEST_PG_PORT` points to a fresh loopback test instance initialized with the database and user `hidro_api_test` and the fixture password `synthetic-fixtures`. It applies repository migrations and inserts its own synthetic rows. Run `yarn build` and `yarn lint` to check the application and source files.
 
 ## Deployment
 
