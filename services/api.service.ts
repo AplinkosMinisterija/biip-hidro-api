@@ -3,6 +3,7 @@ import pick from 'lodash/pick';
 import moleculer, { ActionSchema, Context, Errors } from 'moleculer';
 import { Action, Method, Service } from 'moleculer-decorators';
 import ApiGateway from 'moleculer-web';
+import { ReadAdmission } from '../api/read-admission';
 import { ReadError } from '../api/read-params';
 import { streamReadArray } from '../api/read-response';
 import { RequestMessage } from '../types';
@@ -24,8 +25,6 @@ const aliases = {
 };
 
 const internal: ActionSchema = { rest: null, visibility: 'protected' };
-const MAX_IN_FLIGHT = 2;
-const RESPONSE_DEADLINE_MS = 25_000;
 
 function sendReadError(
   req: IncomingMessage,
@@ -144,8 +143,7 @@ function sendReadError(
   },
 })
 export default class ApiService extends moleculer.Service {
-  private activeReads = 0;
-  private activeHeavyReads = 0;
+  private readonly readAdmission = new ReadAdmission();
 
   @Method
   parseQueryString(req: IncomingMessage) {
@@ -173,38 +171,7 @@ export default class ApiService extends moleculer.Service {
     const heavy =
       action === aliases['GET /hydroPowerPlants/map'] ||
       action === aliases['GET /events/all'];
-    if (
-      this.activeReads >= MAX_IN_FLIGHT ||
-      (heavy && this.activeHeavyReads >= 1)
-    ) {
-      throw new ReadError('Too many concurrent reads', 503);
-    }
-    this.activeReads++;
-    if (heavy) this.activeHeavyReads++;
-    const timer = setTimeout(() => res.destroy(), RESPONSE_DEADLINE_MS);
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      clearTimeout(timer);
-      res.removeListener('finish', release);
-      res.removeListener('close', release);
-      this.activeReads--;
-      if (heavy) this.activeHeavyReads--;
-    };
-    try {
-      // Hold the slot while the action runs, including after client disconnect.
-      const result = await call();
-      if (res.writableFinished || res.destroyed) release();
-      else {
-        res.once('finish', release);
-        res.once('close', release);
-      }
-      return result;
-    } catch (error) {
-      release();
-      throw error;
-    }
+    return this.readAdmission.run(heavy, res, call);
   }
 
   @Method

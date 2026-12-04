@@ -1,3 +1,4 @@
+import { Agent, get, Server, ServerResponse } from 'http';
 import { ServiceBroker } from 'moleculer';
 import type { AddressInfo } from 'net';
 import {
@@ -51,6 +52,7 @@ const publicEvent = {
 
 let broker: ServiceBroker;
 let base: string;
+let server: Server;
 let eventsService: EventsService;
 let plantsService: PlantsService;
 let seedService: SeedService;
@@ -122,9 +124,8 @@ beforeAll(async () => {
   eventsService = broker.createService(EventsService) as EventsService;
   seedService = broker.createService(SeedService) as SeedService;
   await broker.start();
-  base = `http://127.0.0.1:${
-    (api.server.address() as AddressInfo).port
-  }/hidro/api`;
+  server = api.server;
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/hidro/api`;
 
   // Keep the installed adapter, Knex SQL building and result mapping. Replace the driver connection.
   for (const service of [plantsService, eventsService]) {
@@ -177,6 +178,25 @@ function request(
   options?: RequestInit
 ) {
   return httpFetch(`${base}/${path}?${new URLSearchParams(query)}`, options);
+}
+
+function deferred<T>() {
+  let resolve: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function nextServerResponse() {
+  return new Promise<ServerResponse>((resolve) => {
+    // Let the gateway reach admission after the request event.
+    server.once('request', (_req, res) => setImmediate(() => resolve(res)));
+  });
+}
+
+async function readJson(response: Response) {
+  return { status: response.status, body: await response.json() };
 }
 
 const mapQuery = {
@@ -311,33 +331,149 @@ test('streams the map and events as JSON arrays after their queries complete', a
   }
 });
 
-test('allows plant details alongside one heavy read and rejects another heavy read', async () => {
-  let entered: () => void;
-  let complete: (rows: (typeof event)[]) => void;
-  const started = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  eventRows = () => {
-    entered();
-    return new Promise((resolve) => {
-      complete = resolve;
-    });
+test('queues a second heavy HTTP read and serves plant details alongside the first', async () => {
+  const started = deferred<void>();
+  const complete = deferred<void>();
+  eventRows = async () => {
+    started.resolve();
+    await complete.promise;
+    return [event];
   };
-  const first = request('events/all', plantQuery);
-  await started;
+  const cleanup = new AbortController();
+  const options = { signal: cleanup.signal };
+  const first = request('events/all', plantQuery, options).then(readJson);
+  let second: ReturnType<typeof readJson>;
   try {
-    await expectSafeError(await request('hydroPowerPlants/map', mapQuery), 503);
-    const detail = await request('hydroPowerPlants/1');
-    expect(detail.status).toBe(200);
-    await detail.json();
+    await started.promise;
+    const arriving = nextServerResponse();
+    second = request('hydroPowerPlants/map', mapQuery, options).then(readJson);
+    await arriving;
+    expect(driverQuery).not.toHaveBeenCalledWith(
+      expect.stringContaining('from "hydro_power_plants"'),
+      expect.anything()
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+    await expect(
+      request('hydroPowerPlants/1', {}, options).then(readJson)
+    ).resolves.toEqual({
+      status: 200,
+      body: expect.objectContaining({ id: 1 }),
+    });
+    complete.resolve();
+    await expect(first).resolves.toEqual({ status: 200, body: [publicEvent] });
+    await expect(second).resolves.toEqual({
+      status: 200,
+      body: [
+        expect.objectContaining({ id: 1 }),
+        expect.objectContaining({ id: 2 }),
+      ],
+    });
   } finally {
-    complete([event]);
-    const response = await first;
-    expect(response.status).toBe(200);
-    await response.json();
-    eventRows = async () => [event];
+    complete.resolve();
+    cleanup.abort();
+    await Promise.allSettled([first, second]);
   }
-  expect((await request('hydroPowerPlants/map', mapQuery)).status).toBe(200);
+});
+
+test('bounds the heavy read queue, removes closed clients and serves remaining reads in arrival order', async () => {
+  const firstStarted = deferred<void>();
+  const firstDone = deferred<void>();
+  const secondStarted = deferred<void>();
+  const secondDone = deferred<void>();
+  const order: unknown[] = [];
+  eventRows = async (values) => {
+    const id = values[2];
+    order.push(id);
+    if (id === 1) {
+      firstStarted.resolve();
+      await firstDone.promise;
+    }
+    if (id === 2) {
+      secondStarted.resolve();
+      await secondDone.promise;
+    }
+    return [event];
+  };
+  const query = (id: number) => ({
+    query: JSON.stringify({ time: TIME, hydroPowerPlant: id }),
+  });
+  const cleanup = new AbortController();
+  const options = { signal: cleanup.signal };
+  const originalClient = new Agent({ keepAlive: true, maxSockets: 1 });
+  const originalRead = (id: number) =>
+    new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+      const url = `${base}/events/all?${new URLSearchParams(query(id))}`;
+      get(url, { agent: originalClient, ...options }, async (res) => {
+        try {
+          let text = '';
+          for await (const chunk of res.setEncoding('utf8')) text += chunk;
+          resolve({ status: res.statusCode, body: JSON.parse(text) });
+        } catch (error) {
+          reject(error);
+        }
+      }).once('error', reject);
+    });
+
+  const cancellation = new AbortController();
+  const first = originalRead(1);
+  const pending = [first];
+  const queued = async (id: number, signal = cleanup.signal) => {
+    const arrived = nextServerResponse();
+    const read = request('events/all', query(id), { signal }).then(readJson);
+    pending.push(read);
+    const res = await arrived;
+    expect(res.headersSent).toBe(false);
+    return { res, read };
+  };
+  try {
+    await firstStarted.promise;
+    await queued(2);
+    await queued(3);
+    const { res, read } = await queued(4, cancellation.signal);
+    await queued(5);
+    const overflowArrival = nextServerResponse();
+    const overflow = request('events/all', query(6), options).then(readJson);
+    pending.push(overflow);
+    expect((await overflowArrival).writableEnded).toBe(true);
+    await expect(overflow).resolves.toEqual({
+      status: 503,
+      body: { code: 503, message: 'Too many concurrent reads' },
+    });
+    await expect(
+      request('hydroPowerPlants/1', {}, options).then(readJson)
+    ).resolves.toEqual({
+      status: 200,
+      body: expect.objectContaining({ id: 1 }),
+    });
+    expect(order).toEqual([1]);
+
+    const closed = new Promise<void>((resolve) => res.once('close', resolve));
+    cancellation.abort();
+    await expect(read).rejects.toMatchObject({ name: 'AbortError' });
+    await closed;
+    await queued(7);
+
+    firstDone.resolve();
+    await first;
+    await secondStarted.promise;
+    const arrived = nextServerResponse();
+    pending.push(originalRead(8));
+    await arrived;
+    expect(order).toEqual([1, 2]);
+    secondDone.resolve();
+
+    await expect(
+      Promise.all(pending.filter((item) => item !== read && item !== overflow))
+    ).resolves.toEqual(Array(6).fill({ status: 200, body: [publicEvent] }));
+    expect(order).toEqual([1, 2, 3, 5, 7, 8]);
+  } finally {
+    cancellation.abort();
+    cleanup.abort();
+    firstDone.resolve();
+    secondDone.resolve();
+    await Promise.allSettled(pending);
+    originalClient.destroy();
+  }
 });
 
 test('keeps map pagination hints and groups complete, ordered series by plant', async () => {
@@ -691,13 +827,14 @@ test('bounds both declared and streamed GIS body bytes and the feature count', a
   );
 });
 
-test('aborts a stalled GIS body and rejects concurrent reads without a queue', async () => {
+test('keeps ping responsive and serves a queued read after stalled GIS reads time out', async () => {
   let arrivals = 0;
   let entered: () => void;
   const enteredGis = new Promise<void>((resolve) => {
     entered = resolve;
   });
   const signals: AbortSignal[] = [];
+  const defaultFetch = mockFetch.getMockImplementation();
   mockFetch.mockImplementation(async (_url, { signal }) => {
     signals.push(signal);
     if (++arrivals === 2) entered();
@@ -713,20 +850,36 @@ test('aborts a stalled GIS body and rejects concurrent reads without a queue', a
       })
     );
   });
+  const cleanup = new AbortController();
+  const options = { signal: cleanup.signal };
+  const first = request('hydroPowerPlants/uetk/1', {}, options).then(readJson);
+  const second = request('hydroPowerPlants/uetk/2', {}, options).then(readJson);
+  let queued: ReturnType<typeof readJson>;
   try {
-    const first = request('hydroPowerPlants/uetk/1');
-    const second = request('hydroPowerPlants/uetk/2');
     await enteredGis;
-    const denied = await request('events/all', plantQuery);
-    const ping = await request('ping');
-    await expectSafeError(denied, 503);
-    expect(ping.status).toBe(200);
-    for (const active of await Promise.all([first, second])) {
-      await expectSafeError(active, 504, 'GIS request timed out');
-    }
+    const arrived = nextServerResponse();
+    queued = request('events/all', plantQuery, options).then(readJson);
+    await arrived;
+    await expect(request('ping', {}, options).then(readJson)).resolves.toEqual({
+      status: 200,
+      body: { timestamp: expect.any(Number) },
+    });
+    expect(signals.every((signal) => !signal.aborted)).toBe(true);
+    expect(driverQuery).not.toHaveBeenCalledWith(
+      expect.stringContaining('from "events"'),
+      expect.anything()
+    );
+    await expect(Promise.all([first, second])).resolves.toEqual(
+      Array(2).fill({
+        status: 504,
+        body: { code: 504, message: 'GIS request timed out' },
+      })
+    );
     expect(signals.every((signal) => signal.aborted)).toBe(true);
-    expect((await request('events/all', plantQuery)).status).toBe(200);
+    await expect(queued).resolves.toEqual({ status: 200, body: [publicEvent] });
   } finally {
-    mockFetch.mockReset();
+    cleanup.abort();
+    await Promise.allSettled([first, second, queued]);
+    mockFetch.mockImplementation(defaultFetch);
   }
 }, 10_000);
